@@ -358,6 +358,7 @@ static IMP OriginalLocalImage;
 static IMP OriginalResourceImage;
 static IMP OriginalResourceImageBoost;
 extern "C" void YTKACEShortsTopBarChildMoved(UIView *view);
+extern "C" void YTKACEShortsSaveIconLoaded(UIView *view);
 
 static __thread void *YTKACELoadingImageNode;
 static const void *YTKACEIconNameAssociation = &YTKACEIconNameAssociation;
@@ -365,6 +366,41 @@ static const void *YTKACEIconNameAssociation = &YTKACEIconNameAssociation;
 static BOOL YTKACEIsShortsTopBarIcon(NSString *name) {
     NSString *icon = name.lastPathComponent.lowercaseString;
     return [icon hasPrefix:@"bubble_stack"] || [icon containsString:@"search"];
+}
+
+// Save's icon in any of its variants (bookmark_24pt, bookmark_fill_24pt, ...).
+// Same names as the Save rule in YTKACEPreferenceForIconName below.
+extern "C" BOOL YTKACEIconNameIsSave(NSString *name) {
+    if (![name isKindOfClass:NSString.class]) return NO;
+    NSString *icon = name.lastPathComponent.lowercaseString;
+    if (icon.length == 0) return NO;
+    return [icon containsString:@"bookmark"] ||
+        [icon containsString:@"playlist_add"] ||
+        [icon containsString:@"library_add"] ||
+        [icon hasPrefix:@"save"];
+}
+
+// The view a node is drawn in: its own, or the nearest parent's when the node
+// only has a layer.
+static UIView *YTKACEViewShowingNode(id node) {
+    SEL loaded = NSSelectorFromString(@"isNodeLoaded");
+    SEL layerBacked = NSSelectorFromString(@"isLayerBacked");
+    SEL supernode = NSSelectorFromString(@"supernode");
+    SEL viewSelector = NSSelectorFromString(@"view");
+    for (NSUInteger depth = 0; node != nil && depth < 8; depth++) {
+        if (![node respondsToSelector:loaded] ||
+            !((BOOL (*)(id, SEL))objc_msgSend)(node, loaded)) return nil;
+        BOOL backed = [node respondsToSelector:layerBacked] &&
+            ((BOOL (*)(id, SEL))objc_msgSend)(node, layerBacked);
+        if (!backed) {
+            if (![node respondsToSelector:viewSelector]) return nil;
+            UIView *view = ((UIView *(*)(id, SEL))objc_msgSend)(node, viewSelector);
+            return [view isKindOfClass:UIView.class] ? view : nil;
+        }
+        node = [node respondsToSelector:supernode]
+            ? ((id (*)(id, SEL))objc_msgSend)(node, supernode) : nil;
+    }
+    return nil;
 }
 
 static void YTKACETagLoadingNode(NSString *name) {
@@ -381,6 +417,14 @@ static void YTKACETagLoadingNode(NSString *name) {
                 !((BOOL (*)(id, SEL))objc_msgSend)(strongNode, NSSelectorFromString(@"isNodeLoaded"))) return;
             UIView *view = ((UIView *(*)(id, SEL))objc_msgSend)(strongNode, NSSelectorFromString(@"view"));
             if (view.window != nil) YTKACEShortsTopBarChildMoved(view);
+        }];
+    }
+    // Same for Save in the Shorts side rail, which is found by this icon.
+    if (YTKACEIconNameIsSave(name)) {
+        __weak id weakNode = (__bridge id)node;
+        [NSOperationQueue.mainQueue addOperationWithBlock:^{
+            UIView *view = YTKACEViewShowingNode(weakNode);
+            if (view.window != nil) YTKACEShortsSaveIconLoaded(view);
         }];
     }
 }
@@ -497,6 +541,15 @@ static NSArray<NSString *> *YTKACEIconNamesInView(UIView *view) {
         if ([subnodes isKindOfClass:NSArray.class]) [pending addObjectsFromArray:subnodes];
     }
     return names;
+}
+
+// For the Shorts side rail, where Save has no identifier either.
+extern "C" NSArray<NSString *> *YTKACEElementIconNamesInView(UIView *view) {
+    return YTKACEIconNamesInView(view);
+}
+
+extern "C" BOOL YTKACEElementIconNamesAvailable(void) {
+    return OriginalLocalImage != NULL;
 }
 
 static NSString *YTKACEIconPreferenceInView(UIView *view) {
