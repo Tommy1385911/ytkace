@@ -14,7 +14,7 @@ on:
         default: "https://www.dropbox.com/scl/fi/o2ltyli6sfmw4h62sop29/com.google.ios.youtube-21.50.4-eeveedecrypter.ipa?rlkey=f5i3gc3gd67bwmk87jcuy4y3a&st=e78jfm0h&dl=1"
         type: string
       runner:
-        description: Machine that packages the IPA. macos-latest also adds the Open in YTKACE Safari extension, but its queue can time out.
+        description: Machine that packages the IPA. ubuntu takes the Safari extension from the matching upstream release; macos-latest compiles it, but its queue can time out.
         required: false
         default: ubuntu-24.04
         type: choice
@@ -136,19 +136,29 @@ jobs:
           else
             output="YTKACE_${tweak_version}_YouTube_${youtube_version}.ipa"
           fi
+          # Open in YTKACE Safari extension, off until turned on in Settings.
           if [ "$RUNNER_OS" = "macOS" ]; then
-            # Open in YTKACE Safari extension, off until turned on in Settings.
-            # It is built with Xcode, so only the macOS runner adds it.
             bash Scripts/build-safari-extension.sh safari-extension iphoneos
-            SAFARI_EXTENSION_APPEX=safari-extension/OpenInYTKACE.appex \
-              bash Scripts/sideload-repack.sh YouTube.ipa "$dylib" "$output"
+            appex=safari-extension/OpenInYTKACE.appex
           else
+            # The extension is compiled with Xcode, which Linux doesn't have, so
+            # take the one from the upstream release this build is based on
+            # (1.2.2.1 -> 1.2.2). Its sources are the same as in this branch.
+            upstream_version="$(printf '%s' "$tweak_version" | cut -d. -f1-3)"
+            upstream_ipa="${output/_${tweak_version}_/_${upstream_version}_}"
+            curl --fail --location --silent --show-error \
+              "https://github.com/itzzace/ytkace/releases/download/v${upstream_version}/${upstream_ipa}" \
+              --output upstream.ipa
+            mkdir upstream
+            unzip -q upstream.ipa 'Payload/*.app/PlugIns/OpenInYTKACE.appex/*' -d upstream
+            appex="$(find upstream/Payload -type d -name OpenInYTKACE.appex -print -quit)"
+            test -n "$appex"
+            test -f "$appex/OpenInYTKACE"
+          fi
+          SAFARI_EXTENSION_APPEX="$appex" \
             bash Scripts/sideload-repack.sh YouTube.ipa "$dylib" "$output"
-          fi
           bash Tools/verify-artifacts.sh "$dylib" "$output"
-          if [ "$RUNNER_OS" = "macOS" ]; then
-            unzip -l "$output" | grep -q 'PlugIns/OpenInYTKACE.appex/OpenInYTKACE$'
-          fi
+          unzip -l "$output" | grep -q 'PlugIns/OpenInYTKACE.appex/OpenInYTKACE$'
           echo "ipa=$output" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v7
