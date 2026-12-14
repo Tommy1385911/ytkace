@@ -13,6 +13,14 @@ on:
         required: false
         default: "https://www.dropbox.com/scl/fi/o2ltyli6sfmw4h62sop29/com.google.ios.youtube-21.50.4-eeveedecrypter.ipa?rlkey=f5i3gc3gd67bwmk87jcuy4y3a&st=e78jfm0h&dl=1"
         type: string
+      runner:
+        description: Machine that packages the IPA. macos-latest also adds the Open in YTKACE Safari extension, but its queue can time out.
+        required: false
+        default: ubuntu-24.04
+        type: choice
+        options:
+          - ubuntu-24.04
+          - macos-latest
 
 permissions:
   contents: read
@@ -45,7 +53,10 @@ jobs:
 
   package:
     needs: [build, plan]
-    runs-on: macos-latest
+    runs-on: ${{ inputs.runner }}
+    env:
+      THEOS: ${{ github.workspace }}/.theos
+      CI: true
     strategy:
       fail-fast: false
       matrix:
@@ -60,7 +71,23 @@ jobs:
 
       - uses: levibostian/action-hide-sensitive-inputs@v1
 
-      - name: Setup
+      # ldid on Linux comes from the Theos toolchain, as in the Deb workflow.
+      - name: Cache Theos
+        if: runner.os == 'Linux'
+        id: cache-theos
+        uses: actions/cache@v4
+        with:
+          path: ${{ github.workspace }}/.theos
+          key: roothide-theos-${{ runner.os }}-v1
+
+      - name: Setup (Linux)
+        if: runner.os == 'Linux' && steps.cache-theos.outputs.cache-hit != 'true'
+        run: bash -c "$(curl -fsSL https://raw.githubusercontent.com/roothide/theos/master/bin/install-theos)"
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+
+      - name: Setup (macOS)
+        if: runner.os == 'macOS'
         run: brew install ldid dpkg
 
       - name: YouTube
@@ -86,7 +113,13 @@ jobs:
         run: |
           mkdir deb-root
           dpkg-deb -x packages/*.deb deb-root
-          export LDID="$(brew --prefix)/bin/ldid"
+          dylib=deb-root/var/jb/Library/MobileSubstrate/DynamicLibraries/YTKACE.dylib
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            export LDID="$(brew --prefix)/bin/ldid"
+          else
+            export LDID="$THEOS/toolchain/linux/iphone/bin/ldid"
+          fi
+          test -x "$LDID"
           tweak_version="$(awk '/^Version:/ {print $2}' control)"
           youtube_version="$(python3 - <<'PY'
           import plistlib
@@ -103,12 +136,19 @@ jobs:
           else
             output="YTKACE_${tweak_version}_YouTube_${youtube_version}.ipa"
           fi
-          # Open in YTKACE Safari extension, off until turned on in Settings.
-          bash Scripts/build-safari-extension.sh safari-extension iphoneos
-          SAFARI_EXTENSION_APPEX=safari-extension/OpenInYTKACE.appex \
-            bash Scripts/sideload-repack.sh YouTube.ipa deb-root/var/jb/Library/MobileSubstrate/DynamicLibraries/YTKACE.dylib "$output"
-          bash Tools/verify-artifacts.sh deb-root/var/jb/Library/MobileSubstrate/DynamicLibraries/YTKACE.dylib "$output"
-          unzip -l "$output" | grep -q 'PlugIns/OpenInYTKACE.appex/OpenInYTKACE$'
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            # Open in YTKACE Safari extension, off until turned on in Settings.
+            # It is built with Xcode, so only the macOS runner adds it.
+            bash Scripts/build-safari-extension.sh safari-extension iphoneos
+            SAFARI_EXTENSION_APPEX=safari-extension/OpenInYTKACE.appex \
+              bash Scripts/sideload-repack.sh YouTube.ipa "$dylib" "$output"
+          else
+            bash Scripts/sideload-repack.sh YouTube.ipa "$dylib" "$output"
+          fi
+          bash Tools/verify-artifacts.sh "$dylib" "$output"
+          if [ "$RUNNER_OS" = "macOS" ]; then
+            unzip -l "$output" | grep -q 'PlugIns/OpenInYTKACE.appex/OpenInYTKACE$'
+          fi
           echo "ipa=$output" >> "$GITHUB_OUTPUT"
 
       - uses: actions/upload-artifact@v7
