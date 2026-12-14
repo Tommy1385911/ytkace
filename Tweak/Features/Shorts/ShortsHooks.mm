@@ -122,7 +122,66 @@ static void YTKACECollectRailMetrics(UIView *view,
     }
 }
 
+// Set on the view found to be Save: @"frame" or @"icon", for how it was found.
 static const void *YTKACEShortsSaveAssociation = &YTKACEShortsSaveAssociation;
+static const void *YTKACEShortsSaveIconCheckAssociation =
+    &YTKACEShortsSaveIconCheckAssociation;
+// When a Save icon last finished loading, so a view checked before that is
+// checked again.
+static CFAbsoluteTime YTKACEShortsSaveIconLoadedAt;
+
+extern "C" NSArray<NSString *> *YTKACEElementIconNamesInView(UIView *view);
+extern "C" BOOL YTKACEIconNameIsSave(NSString *name);
+
+// In the rail's column and about the size of a button there. Looser than the
+// frame match in YTKACEShortsIsSaveButton, for when the icon says what it is.
+static BOOL YTKACEShortsFrameInRailColumn(CGRect frame,
+                                          const YTKACERailMetrics *metrics) {
+    CGFloat center = metrics->minX + metrics->width / 2.0;
+    return fabs(CGRectGetMidX(frame) - center) <= MAX(12.0, metrics->width / 2.0) &&
+        CGRectGetWidth(frame) > 20.0 &&
+        CGRectGetWidth(frame) <= metrics->width * 2.0 &&
+        CGRectGetHeight(frame) > 20.0 &&
+        CGRectGetHeight(frame) <= metrics->height * 2.0;
+}
+
+// True when there are icons and every one of them is Save's.
+static BOOL YTKACEShortsIconsAreSave(NSArray<NSString *> *names) {
+    if (names.count == 0) return NO;
+    for (NSString *name in names) {
+        if (!YTKACEIconNameIsSave(name)) return NO;
+    }
+    return YES;
+}
+
+// Save has no identifier and a translated label, but its icon is loaded by
+// name, like the Shorts top bar buttons' are. Looked up at most twice a
+// second per view, and once more when a Save icon has loaded since.
+static BOOL YTKACEShortsHasSaveIcon(UIView *view) {
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    NSNumber *checked = objc_getAssociatedObject(
+        view, YTKACEShortsSaveIconCheckAssociation);
+    if (checked != nil &&
+        checked.doubleValue >= YTKACEShortsSaveIconLoadedAt &&
+        now - checked.doubleValue < 0.5) {
+        return NO;
+    }
+    objc_setAssociatedObject(view, YTKACEShortsSaveIconCheckAssociation, @(now),
+                             OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+    return YTKACEShortsIconsAreSave(YTKACEElementIconNamesInView(view));
+}
+
+// A view inside one already found to be Save is part of that button.
+static BOOL YTKACEShortsInsideSaveButton(UIView *view) {
+    NSUInteger depth = 0;
+    for (UIView *parent = view.superview; parent != nil && depth < 24;
+         parent = parent.superview, depth++) {
+        if (objc_getAssociatedObject(parent, YTKACEShortsSaveAssociation) != nil) {
+            return YES;
+        }
+    }
+    return NO;
+}
 
 static BOOL YTKACEShortsIsSaveButton(UIView *view,
                                      UIView *root,
@@ -131,17 +190,46 @@ static BOOL YTKACEShortsIsSaveButton(UIView *view,
     if (view.tag == YTKACEShortsDownloadTag) return NO;
     // Once seen as Save it stays Save. Pausing changes its size, which
     // brought it back on top of Like.
-    BOOL known = objc_getAssociatedObject(view, YTKACEShortsSaveAssociation) != nil;
+    NSString *found = objc_getAssociatedObject(view, YTKACEShortsSaveAssociation);
+    BOOL known = found != nil;
+    if (known && YTKACEShortsInsideSaveButton(view)) {
+        // The view around it turned out to be the button. Count Save once,
+        // or the buttons above it would move down twice, and put this one
+        // back where it was inside the button.
+        objc_setAssociatedObject(view, YTKACEShortsSaveAssociation, nil,
+                                 OBJC_ASSOCIATION_RETAIN_NONATOMIC);
+        NSValue *baseline = objc_getAssociatedObject(
+            view, YTKACEShortsRailTransformAssociation);
+        if (baseline != nil) view.transform = baseline.CGAffineTransformValue;
+        return NO;
+    }
     if (metrics == NULL || !metrics->valid) return known;
     CGRect frame = [view convertRect:view.bounds toView:root];
-    BOOL matches = view.accessibilityLabel.length != 0 &&
+    BOOL labeled = view.accessibilityLabel.length != 0;
+    BOOL matches = labeled &&
         fabs(CGRectGetMinX(frame) - metrics->minX) < 6.0 &&
         fabs(CGRectGetWidth(frame) - metrics->width) < 8.0 &&
         fabs(CGRectGetHeight(frame) - metrics->height) < 14.0;
-    if (matches && !known) {
-        objc_setAssociatedObject(view, YTKACEShortsSaveAssociation, @YES,
+    // The frame match misses a button that is sized a little differently.
+    // Its icon doesn't depend on size, language or the Short being paused.
+    BOOL byIcon = !known && !matches && labeled &&
+        YTKACEShortsFrameInRailColumn(frame, metrics) &&
+        YTKACEShortsHasSaveIcon(view);
+    if ((matches || byIcon) && !known) {
+        if (YTKACEShortsInsideSaveButton(view)) return NO;
+        objc_setAssociatedObject(view, YTKACEShortsSaveAssociation,
+                                 byIcon ? @"icon" : @"frame",
                                  OBJC_ASSOCIATION_RETAIN_NONATOMIC);
-    } else if (known && !matches) {
+        static NSUInteger foundLogged;
+        if (foundLogged < 12 && YTKACEDebugLogsEnabled()) {
+            foundLogged++;
+            YTKACEDebugLog(@"shorts", @"save found by %@ icons=[%@] frame=%@ ref x=%.0f w=%.0f h=%.0f label=%@",
+                           byIcon ? @"icon" : @"frame",
+                           [YTKACEElementIconNamesInView(view) componentsJoinedByString:@","],
+                           NSStringFromCGRect(frame), metrics->minX, metrics->width,
+                           metrics->height, view.accessibilityLabel ?: @"");
+        }
+    } else if (known && !matches && [found isEqual:@"frame"]) {
         static NSUInteger logged;
         if (logged++ < 5) {
             YTKACEDebugLog(@"shorts", @"save no longer matches frame=%@ ref x=%.0f w=%.0f h=%.0f label=%@",
@@ -149,7 +237,31 @@ static BOOL YTKACEShortsIsSaveButton(UIView *view,
                            metrics->height, view.accessibilityLabel ?: @"");
         }
     }
-    return matches || known;
+    return matches || byIcon || known;
+}
+
+// Save's icon can load after the rail is on screen. Lay the Short out again
+// then, so the button is found (and hidden or moved with the others) at once.
+extern "C" void YTKACEShortsSaveIconLoaded(UIView *view) {
+    NSMutableArray<UIView *> *hosts = [NSMutableArray array];
+    NSUInteger depth = 0;
+    for (UIView *candidate = view; candidate != nil && depth < 64;
+         candidate = candidate.superview, depth++) {
+        // Already found: nothing to do.
+        if (objc_getAssociatedObject(candidate, YTKACEShortsSaveAssociation) != nil) return;
+        if ([YTKACEReelViews containsObject:candidate]) [hosts addObject:candidate];
+    }
+    if (hosts.count == 0) return;
+    CFAbsoluteTime now = CFAbsoluteTimeGetCurrent();
+    YTKACEShortsSaveIconLoadedAt = now;
+    // A few extra layouts in a row at most, then about one a second.
+    static double allowance = 5.0;
+    static CFAbsoluteTime refilledAt;
+    if (refilledAt != 0.0) allowance = MIN(5.0, allowance + (now - refilledAt));
+    refilledAt = now;
+    if (allowance < 1.0) return;
+    allowance -= 1.0;
+    for (UIView *host in hosts) [host setNeedsLayout];
 }
 
 // Ask (YouTube's AI questions) is a newer rail button. Its identifier
